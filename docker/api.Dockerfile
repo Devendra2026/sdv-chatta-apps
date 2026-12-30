@@ -11,8 +11,8 @@ RUN turbo prune api --docker
 FROM base AS installer
 COPY --from=pruner /app/out/json/ .
 COPY --from=pruner /app/out/pnpm-lock.yaml ./pnpm-lock.yaml
-RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
-    pnpm install --frozen-lockfile --store-dir /pnpm/store
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --store-dir /pnpm/store --fetch-timeout=120000 --fetch-retries=5 --network-concurrency=8
 COPY --from=pruner /app/out/full/ .
 # Prisma 7 prisma.config.ts requires DATABASE_URL even for `generate`.
 # This value is installer-only (runner starts FROM base) and is never used

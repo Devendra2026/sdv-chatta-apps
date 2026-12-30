@@ -13,8 +13,8 @@ ARG API_INTERNAL_URL=http://chhata-api:4000
 ENV API_INTERNAL_URL=$API_INTERNAL_URL
 COPY --from=pruner /app/out/json/ .
 COPY --from=pruner /app/out/pnpm-lock.yaml ./pnpm-lock.yaml
-RUN --mount=type=cache,id=pnpm,target=/pnpm/store \
-    pnpm install --frozen-lockfile --store-dir /pnpm/store
+RUN --mount=type=cache,id=pnpm,target=/pnpm/store,sharing=locked \
+    pnpm install --frozen-lockfile --store-dir /pnpm/store --fetch-timeout=120000 --fetch-retries=5 --network-concurrency=8
 COPY --from=pruner /app/out/full/ .
 # Workspace packages export dist/ only; .dockerignore excludes **/dist.
 RUN pnpm --filter @workspace/types build
