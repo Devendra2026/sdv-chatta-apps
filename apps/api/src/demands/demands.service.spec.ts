@@ -81,10 +81,11 @@ describe("DemandsService.publishForWard", () => {
     survey: { findMany: jest.Mock }
     propertyDemand: {
       findUnique: jest.Mock
+      findMany: jest.Mock
       create: jest.Mock
       update: jest.Mock
     }
-    payment: { aggregate: jest.Mock; findMany: jest.Mock }
+    payment: { aggregate: jest.Mock; groupBy: jest.Mock; findMany: jest.Mock }
   }
   let audit: { log: jest.Mock }
 
@@ -102,11 +103,13 @@ describe("DemandsService.publishForWard", () => {
       survey: { findMany: jest.fn() },
       propertyDemand: {
         findUnique: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
         create: jest.fn(),
         update: jest.fn(),
       },
       payment: {
         aggregate: jest.fn().mockResolvedValue({ _sum: { amount: 0 } }),
+        groupBy: jest.fn().mockResolvedValue([]),
         findMany: jest.fn().mockResolvedValue([]),
       },
     }
@@ -168,14 +171,17 @@ describe("DemandsService.publishForWard", () => {
     prisma.survey.findMany
       .mockResolvedValueOnce([survey])
       .mockResolvedValueOnce([])
-    prisma.propertyDemand.findUnique.mockResolvedValue({
-      id: "demand-existing",
-      arrears: 500,
-      amountPaid: 200,
-    })
-    prisma.payment.aggregate.mockResolvedValue({
-      _sum: { amount: 200 },
-    })
+    prisma.propertyDemand.findMany.mockResolvedValueOnce([
+      {
+        id: "demand-existing",
+        surveyId: survey.id,
+        arrears: 500,
+        amountPaid: 200,
+      },
+    ])
+    prisma.payment.groupBy.mockResolvedValueOnce([
+      { surveyId: survey.id, _sum: { amount: 200 } },
+    ])
     prisma.propertyDemand.update.mockResolvedValue({
       id: "demand-existing",
       status: "PUBLISHED",

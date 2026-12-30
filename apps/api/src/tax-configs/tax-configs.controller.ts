@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   Patch,
   Post,
@@ -38,6 +40,7 @@ export class TaxConfigsController {
   }
 
   @Post("copy-to-wards")
+  @HttpCode(HttpStatus.OK)
   @RequirePermission("settings:update")
   copyToWards(@Body() dto: CopyTaxToWardsDto, @CurrentUser() user: AuthUser) {
     return this.taxConfigsService.copyToAllWards(dto, user.id)
@@ -76,6 +79,7 @@ export class TaxConfigsController {
   }
 
   @Post(":id/publish")
+  @HttpCode(HttpStatus.OK)
   @RequirePermission("settings:update")
   publish(
     @Param("id") id: string,

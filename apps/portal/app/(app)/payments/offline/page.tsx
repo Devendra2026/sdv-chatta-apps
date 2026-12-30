@@ -57,12 +57,19 @@ type SurveyRow = {
   id: string
   surveyId: string
   ownerName: string | null
+  ownerFatherName?: string | null
   mobile?: string | null
   ward: { id?: string; name: string; number: number } | null
   propertyNo: string | null
   parcelNo?: string | null
   houseNo?: string | null
   propertyUse: string | null
+  taxRateZone?: string | null
+  locality?: string | null
+  streetName?: string | null
+  colony?: string | null
+  plotAreaSqFt?: string | number | null
+  totalBuiltUpAreaSqFt?: string | number | null
 }
 
 type SurveyDetail = SurveyRow & {
@@ -154,6 +161,7 @@ export default function OfflinePaymentPage() {
   const [wardId, setWardId] = React.useState("")
   const [search, setSearch] = React.useState("")
   const [debouncedSearch, setDebouncedSearch] = React.useState("")
+  const debouncedSearchRef = React.useRef("")
   const [page, setPage] = React.useState(1)
   const [selectedId, setSelectedId] = React.useState<string | null>(null)
   const [lastReceipt, setLastReceipt] =
@@ -161,10 +169,13 @@ export default function OfflinePaymentPage() {
   const idempotencyKeyRef = React.useRef<string | null>(null)
 
   React.useEffect(() => {
+    const trimmed = search.trim()
+    if (trimmed === debouncedSearchRef.current) return
     const t = window.setTimeout(() => {
-      setDebouncedSearch(search.trim())
+      debouncedSearchRef.current = trimmed
+      setDebouncedSearch(trimmed)
       setPage(1)
-    }, 300)
+    }, 400)
     return () => window.clearTimeout(t)
   }, [search])
 
@@ -203,6 +214,10 @@ export default function OfflinePaymentPage() {
 
   const surveysQuery = useQuery({
     queryKey: ["offline-surveys", wardId, debouncedSearch, page],
+    placeholderData: (previousData) => previousData,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: 0,
     queryFn: async () => {
       const params = new URLSearchParams()
       params.set("page", String(page))
@@ -461,7 +476,7 @@ export default function OfflinePaymentPage() {
                   <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
                   <Input
                     className="pl-8"
-                    placeholder="Owner, survey ID, property no, parcel, house…"
+                    placeholder="Owner, father name, survey ID, property no, parcel, house…"
                     value={search}
                     onChange={(e) => {
                       setSearch(e.target.value)
@@ -473,21 +488,26 @@ export default function OfflinePaymentPage() {
             </div>
 
             <div className="overflow-x-auto rounded-lg border">
-              <table className="w-full min-w-[560px] text-sm">
+              <table className="w-full min-w-[920px] text-sm">
                 <thead>
                   <tr className="border-b bg-muted/50 text-left">
                     <th className="px-3 py-2 font-medium">Survey ID</th>
                     <th className="px-3 py-2 font-medium">Owner</th>
+                    <th className="px-3 py-2 font-medium">Mobile</th>
                     <th className="px-3 py-2 font-medium">Ward</th>
                     <th className="px-3 py-2 font-medium">Property</th>
                     <th className="px-3 py-2 font-medium">House</th>
+                    <th className="px-3 py-2 font-medium">Use</th>
+                    <th className="px-3 py-2 font-medium">Area (sq.ft)</th>
+                    <th className="px-3 py-2 font-medium">Locality</th>
+                    <th className="px-3 py-2 font-medium">Tax Zone</th>
                   </tr>
                 </thead>
                 <tbody>
                   {surveysQuery.isLoading ? (
                     <tr>
                       <td
-                        colSpan={5}
+                        colSpan={10}
                         className="px-3 py-8 text-center text-muted-foreground"
                       >
                         <Loader2 className="mx-auto size-5 animate-spin" />
@@ -496,7 +516,7 @@ export default function OfflinePaymentPage() {
                   ) : surveyRows.length === 0 ? (
                     <tr>
                       <td
-                        colSpan={5}
+                        colSpan={10}
                         className="px-3 py-8 text-center text-muted-foreground"
                       >
                         No properties found
@@ -505,6 +525,10 @@ export default function OfflinePaymentPage() {
                   ) : (
                     surveyRows.map((row) => {
                       const active = selectedId === row.id
+                      const area =
+                        row.totalBuiltUpAreaSqFt ?? row.plotAreaSqFt ?? null
+                      const locality =
+                        row.locality ?? row.streetName ?? row.colony ?? null
                       return (
                         <tr
                           key={row.id}
@@ -513,17 +537,39 @@ export default function OfflinePaymentPage() {
                           }`}
                           onClick={() => setSelectedId(row.id)}
                         >
-                          <td className="px-3 py-2 font-medium">
+                          <td className="px-3 py-2 font-medium whitespace-nowrap">
                             {row.surveyId}
                           </td>
-                          <td className="px-3 py-2">{row.ownerName ?? "—"}</td>
                           <td className="px-3 py-2">
+                            <div>{row.ownerName ?? "—"}</div>
+                            {row.ownerFatherName ? (
+                              <div className="text-xs text-muted-foreground">
+                                S/O {row.ownerFatherName}
+                              </div>
+                            ) : null}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {row.mobile ?? "—"}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
                             {row.ward
                               ? `${String(row.ward.number).padStart(2, "0")} · ${row.ward.name}`
                               : "—"}
                           </td>
                           <td className="px-3 py-2">{row.propertyNo ?? "—"}</td>
                           <td className="px-3 py-2">{row.houseNo ?? "—"}</td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {row.propertyUse ?? "—"}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {area ?? "—"}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {locality ?? "—"}
+                          </td>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            {row.taxRateZone ?? "—"}
+                          </td>
                         </tr>
                       )
                     })

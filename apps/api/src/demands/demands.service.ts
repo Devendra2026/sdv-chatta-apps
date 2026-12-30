@@ -148,21 +148,24 @@ export class DemandsService {
   async publishForWard(
     wardId: string,
     assessmentYearId: string,
-    actorId?: string
+    actorId?: string,
+    tx?: Prisma.TransactionClient
   ): Promise<{ created: number; updated: number; total: number }> {
-    const ward = await this.prisma.ward.findUnique({
+    const db = tx ?? this.prisma
+    const ward = await db.ward.findUnique({
       where: { id: wardId },
       select: { id: true },
     })
     if (!ward) throw new NotFoundException("Ward not found")
 
-    await this.assertAssessmentYear(assessmentYearId)
+    await this.assertAssessmentYear(assessmentYearId, db)
 
     const taxConfig = await this.loadPublishedTaxConfigForDues(
       wardId,
-      assessmentYearId
+      assessmentYearId,
+      db
     )
-    const rules = await this.loadPublishedRules(assessmentYearId)
+    const rules = await this.loadPublishedRules(assessmentYearId, db)
 
     const batchSize = 100
     let created = 0
@@ -170,7 +173,7 @@ export class DemandsService {
     let cursor: string | undefined
 
     for (;;) {
-      const surveys = await this.prisma.survey.findMany({
+      const surveys = await db.survey.findMany({
         where: {
           wardId,
           status: "ACTIVE",
@@ -183,16 +186,71 @@ export class DemandsService {
       })
       if (surveys.length === 0) break
 
-      for (const survey of surveys) {
-        const existing = await this.prisma.propertyDemand.findUnique({
+      const surveyIds = surveys.map((s) => s.id)
+      const [existingRows, paymentGroups, priorPayments] = await Promise.all([
+        db.propertyDemand.findMany({
           where: {
-            surveyId_assessmentYearId: {
-              surveyId: survey.id,
-              assessmentYearId,
-            },
+            assessmentYearId,
+            surveyId: { in: surveyIds },
           },
-          select: { id: true },
+        }),
+        db.payment.groupBy({
+          by: ["surveyId"],
+          where: {
+            surveyId: { in: surveyIds },
+            assessmentYearId,
+            status: "SUCCESS",
+          },
+          _sum: { amount: true },
+        }),
+        db.payment.findMany({
+          where: {
+            surveyId: { in: surveyIds },
+            status: "SUCCESS",
+            assessmentYearId: { not: null },
+            NOT: { assessmentYearId },
+          },
+          select: { surveyId: true, assessmentYearId: true },
+          distinct: ["surveyId", "assessmentYearId"],
+        }),
+      ])
+      const existingBySurveyId = new Map(
+        existingRows.map((row) => [row.surveyId, row])
+      )
+      const amountPaidBySurveyId = new Map(
+        paymentGroups.map((g) => [g.surveyId, toNumber(g._sum.amount ?? 0)])
+      )
+
+      const priorYearIds = [
+        ...new Set(
+          priorPayments
+            .map((p) => p.assessmentYearId)
+            .filter((id): id is string => Boolean(id))
+        ),
+      ]
+      const priorDemandKeys = new Set<string>()
+      if (priorYearIds.length > 0) {
+        const priorDemands = await db.propertyDemand.findMany({
+          where: {
+            surveyId: { in: surveyIds },
+            assessmentYearId: { in: priorYearIds },
+          },
+          select: { surveyId: true, assessmentYearId: true },
         })
+        for (const d of priorDemands) {
+          priorDemandKeys.add(`${d.surveyId}:${d.assessmentYearId}`)
+        }
+      }
+      const priorYearIssueBySurveyId = new Set<string>()
+      for (const p of priorPayments) {
+        if (!p.assessmentYearId || !p.surveyId) continue
+        if (!priorDemandKeys.has(`${p.surveyId}:${p.assessmentYearId}`)) {
+          priorYearIssueBySurveyId.add(p.surveyId)
+        }
+      }
+
+      for (const survey of surveys) {
+        const existing = existingBySurveyId.get(survey.id) ?? null
         await this.upsertPublishedDemandForSurvey({
           survey,
           assessmentYearId,
@@ -200,6 +258,11 @@ export class DemandsService {
           rules,
           preserveArrears: true,
           actorId,
+          tx: db,
+          existingDemand: existing,
+          amountPaidOverride: amountPaidBySurveyId.get(survey.id) ?? 0,
+          priorYearIssueOverride: priorYearIssueBySurveyId.has(survey.id),
+          includeRelations: false,
         })
         if (existing) updated += 1
         else created += 1
@@ -210,27 +273,32 @@ export class DemandsService {
     }
 
     const total = created + updated
-    await this.audit.log({
-      action: "PUBLISH_WARD",
-      entity: "PropertyDemand",
-      entityId: `${wardId}:${assessmentYearId}`,
-      newValue: {
-        wardId,
-        assessmentYearId,
-        created,
-        updated,
-        total,
-        taxConfigId: taxConfig.id,
-        taxConfigVersion: taxConfig.version,
-      },
-      actorId,
-    })
+    if (!tx) {
+      await this.audit.log({
+        action: "PUBLISH_WARD",
+        entity: "PropertyDemand",
+        entityId: `${wardId}:${assessmentYearId}`,
+        newValue: {
+          wardId,
+          assessmentYearId,
+          created,
+          updated,
+          total,
+          taxConfigId: taxConfig.id,
+          taxConfigVersion: taxConfig.version,
+        },
+        actorId,
+      })
+    }
 
     return { created, updated, total }
   }
 
-  private async assertAssessmentYear(assessmentYearId: string) {
-    const year = await this.prisma.referenceEntry.findUnique({
+  private async assertAssessmentYear(
+    assessmentYearId: string,
+    db: Prisma.TransactionClient = this.prisma
+  ) {
+    const year = await db.referenceEntry.findUnique({
       where: { id: assessmentYearId },
       include: { category: true },
     })
@@ -241,9 +309,10 @@ export class DemandsService {
 
   private async loadPublishedTaxConfigForDues(
     wardId: string,
-    assessmentYearId: string
+    assessmentYearId: string,
+    db: Prisma.TransactionClient = this.prisma
   ): Promise<TaxConfigForDues> {
-    const taxConfig = await this.prisma.taxConfig.findUnique({
+    const taxConfig = await db.taxConfig.findUnique({
       where: {
         wardId_assessmentYearId: { wardId, assessmentYearId },
       },
@@ -305,6 +374,11 @@ export class DemandsService {
     rules: TaxAdjustmentRuleInput[]
     preserveArrears: boolean
     actorId?: string
+    tx?: Prisma.TransactionClient
+    existingDemand?: { id: string; arrears: { toString(): string } | number } | null
+    amountPaidOverride?: number
+    priorYearIssueOverride?: boolean
+    includeRelations?: boolean
   }) {
     const {
       survey,
@@ -313,22 +387,31 @@ export class DemandsService {
       rules,
       preserveArrears,
       actorId,
+      tx,
+      existingDemand,
+      amountPaidOverride,
+      priorYearIssueOverride,
+      includeRelations = true,
     } = input
+    const db = tx ?? this.prisma
 
-    const existing = await this.prisma.propertyDemand.findUnique({
-      where: {
-        surveyId_assessmentYearId: {
-          surveyId: survey.id,
-          assessmentYearId,
-        },
-      },
-    })
+    const existing =
+      existingDemand !== undefined
+        ? existingDemand
+        : await db.propertyDemand.findUnique({
+            where: {
+              surveyId_assessmentYearId: {
+                surveyId: survey.id,
+                assessmentYearId,
+              },
+            },
+          })
 
     const dues = computePublicDuesPayload(survey, taxConfig)
-    const amountPaid = await this.sumSuccessPayments(
-      survey.id,
-      assessmentYearId
-    )
+    const amountPaid =
+      amountPaidOverride !== undefined
+        ? amountPaidOverride
+        : await this.sumSuccessPayments(survey.id, assessmentYearId, db)
     const arrears = preserveArrears
       ? existing
         ? toNumber(existing.arrears)
@@ -347,10 +430,14 @@ export class DemandsService {
       amountPaid,
     })
 
-    const priorYearIssue = await this.hasPriorYearPaymentsWithoutDemand(
-      survey.id,
-      assessmentYearId
-    )
+    const priorYearIssue =
+      priorYearIssueOverride !== undefined
+        ? priorYearIssueOverride
+        : await this.hasPriorYearPaymentsWithoutDemand(
+            survey.id,
+            assessmentYearId,
+            db
+          )
     const verified =
       !(amountPaid > assessment.totalPayable) && !priorYearIssue
 
@@ -382,28 +469,29 @@ export class DemandsService {
     }
 
     if (existing) {
-      return this.prisma.propertyDemand.update({
+      return db.propertyDemand.update({
         where: { id: existing.id },
         data,
-        include: this.include,
+        ...(includeRelations ? { include: this.include } : {}),
       })
     }
 
-    return this.prisma.propertyDemand.create({
+    return db.propertyDemand.create({
       data: {
         surveyId: survey.id,
         assessmentYearId,
         ...data,
       },
-      include: this.include,
+      ...(includeRelations ? { include: this.include } : {}),
     })
   }
 
   private async loadPublishedRules(
-    assessmentYearId: string
+    assessmentYearId: string,
+    db: Prisma.TransactionClient = this.prisma
   ): Promise<TaxAdjustmentRuleInput[]> {
     const now = new Date()
-    const rows = await this.prisma.taxAdjustmentRule.findMany({
+    const rows = await db.taxAdjustmentRule.findMany({
       where: {
         status: "PUBLISHED",
         OR: [{ assessmentYearId: null }, { assessmentYearId }],
@@ -427,9 +515,10 @@ export class DemandsService {
 
   private async sumSuccessPayments(
     surveyId: string,
-    assessmentYearId: string
+    assessmentYearId: string,
+    db: Prisma.TransactionClient = this.prisma
   ): Promise<number> {
-    const agg = await this.prisma.payment.aggregate({
+    const agg = await db.payment.aggregate({
       where: {
         surveyId,
         assessmentYearId,
@@ -445,9 +534,10 @@ export class DemandsService {
    */
   private async hasPriorYearPaymentsWithoutDemand(
     surveyId: string,
-    currentYearId: string
+    currentYearId: string,
+    db: Prisma.TransactionClient = this.prisma
   ): Promise<boolean> {
-    const payments = await this.prisma.payment.findMany({
+    const payments = await db.payment.findMany({
       where: {
         surveyId,
         status: "SUCCESS",
@@ -460,7 +550,7 @@ export class DemandsService {
 
     for (const p of payments) {
       if (!p.assessmentYearId) continue
-      const demand = await this.prisma.propertyDemand.findUnique({
+      const demand = await db.propertyDemand.findUnique({
         where: {
           surveyId_assessmentYearId: {
             surveyId,

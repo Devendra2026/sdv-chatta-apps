@@ -1,10 +1,11 @@
 import {
   BadRequestException,
   ConflictException,
+  GatewayTimeoutException,
   Injectable,
   NotFoundException,
 } from "@nestjs/common"
-import type { Prisma, TaxConfig } from "@prisma/client"
+import { Prisma, type TaxConfig } from "@prisma/client"
 
 import { AuditService } from "../audit/audit.service"
 import { DemandsService } from "../demands/demands.service"
@@ -47,6 +48,29 @@ export class TaxConfigsService {
     private readonly demands: DemandsService
   ) {}
 
+  private readonly transactionTimeoutMs = 25000
+
+  private rethrowTransactionError(err: unknown): never {
+    if (err instanceof Prisma.PrismaClientKnownRequestError) {
+      if (err.code === "P2028") {
+        throw new GatewayTimeoutException(
+          "Request timed out while updating tax rates and demands. No changes were saved. Please try again."
+        )
+      }
+      if (err.code === "P2003") {
+        throw new BadRequestException(
+          "One or more road width or construction type IDs are invalid. No changes were saved."
+        )
+      }
+      if (err.code === "P2034") {
+        throw new ConflictException(
+          "Another tax update is already in progress. No changes were saved. Please retry."
+        )
+      }
+    }
+    throw err
+  }
+
   private readonly include = {
     cells: {
       include: {
@@ -61,23 +85,25 @@ export class TaxConfigsService {
   async getOrCreate(
     wardId: string,
     assessmentYearId: string,
-    actorId?: string
+    actorId?: string,
+    tx?: Prisma.TransactionClient
   ) {
-    const existing = await this.prisma.taxConfig.findUnique({
+    const db = tx ?? this.prisma
+    const existing = await db.taxConfig.findUnique({
       where: { wardId_assessmentYearId: { wardId, assessmentYearId } },
       include: this.include,
     })
     if (existing) return existing
 
-    const ward = await this.prisma.ward.findUnique({ where: { id: wardId } })
+    const ward = await db.ward.findUnique({ where: { id: wardId } })
     if (!ward) throw new NotFoundException("Ward not found")
 
-    const ay = await this.prisma.referenceEntry.findUnique({
+    const ay = await db.referenceEntry.findUnique({
       where: { id: assessmentYearId },
     })
     if (!ay) throw new NotFoundException("Assessment year not found")
 
-    const created = await this.prisma.taxConfig.create({
+    const created = await db.taxConfig.create({
       data: {
         wardId,
         assessmentYearId,
@@ -86,20 +112,22 @@ export class TaxConfigsService {
       include: this.include,
     })
 
-    await this.ensureMatrixCells(created.id)
+    await this.ensureMatrixCells(created.id, db)
 
-    const full = await this.prisma.taxConfig.findUniqueOrThrow({
+    const full = await db.taxConfig.findUniqueOrThrow({
       where: { id: created.id },
       include: this.include,
     })
 
-    await this.audit.log({
-      action: "CREATE",
-      entity: "TaxConfig",
-      entityId: full.id,
-      newValue: { wardId, assessmentYearId },
-      actorId,
-    })
+    if (!tx) {
+      await this.audit.log({
+        action: "CREATE",
+        entity: "TaxConfig",
+        entityId: full.id,
+        newValue: { wardId, assessmentYearId },
+        actorId,
+      })
+    }
 
     return full
   }
@@ -117,38 +145,43 @@ export class TaxConfigsService {
     return config
   }
 
-  private async ensureMatrixCells(taxConfigId: string) {
+  private async ensureMatrixCells(
+    taxConfigId: string,
+    db: Prisma.TransactionClient = this.prisma
+  ) {
     const [roads, constructions] = await Promise.all([
-      this.prisma.referenceEntry.findMany({
+      db.referenceEntry.findMany({
         where: { category: { code: "TAX_RATE_ZONE" }, status: "ACTIVE" },
         orderBy: { sortOrder: "asc" },
       }),
-      this.prisma.referenceEntry.findMany({
+      db.referenceEntry.findMany({
         where: { category: { code: "CONSTRUCTION_TYPE" }, status: "ACTIVE" },
         orderBy: { sortOrder: "asc" },
       }),
     ])
 
-    for (const road of roads) {
-      for (const construction of constructions) {
-        await this.prisma.taxRateCell.upsert({
-          where: {
-            taxConfigId_roadWidthEntryId_constructionEntryId: {
+    await Promise.all(
+      roads.flatMap((road) =>
+        constructions.map((construction) =>
+          db.taxRateCell.upsert({
+            where: {
+              taxConfigId_roadWidthEntryId_constructionEntryId: {
+                taxConfigId,
+                roadWidthEntryId: road.id,
+                constructionEntryId: construction.id,
+              },
+            },
+            create: {
               taxConfigId,
               roadWidthEntryId: road.id,
               constructionEntryId: construction.id,
+              annualRatePerSqFt: 0,
             },
-          },
-          create: {
-            taxConfigId,
-            roadWidthEntryId: road.id,
-            constructionEntryId: construction.id,
-            annualRatePerSqFt: 0,
-          },
-          update: {},
-        })
-      }
-    }
+            update: {},
+          })
+        )
+      )
+    )
   }
 
   private assertEditableDraft(existing: TaxConfig) {
@@ -162,31 +195,41 @@ export class TaxConfigsService {
     }
   }
 
-  private async writeCells(id: string, cells: UpsertTaxCellDto[]) {
-    for (const cell of cells) {
-      await this.prisma.taxRateCell.upsert({
-        where: {
-          taxConfigId_roadWidthEntryId_constructionEntryId: {
+  private async writeCells(
+    id: string,
+    cells: UpsertTaxCellDto[],
+    db: Prisma.TransactionClient = this.prisma
+  ) {
+    await Promise.all(
+      cells.map((cell) =>
+        db.taxRateCell.upsert({
+          where: {
+            taxConfigId_roadWidthEntryId_constructionEntryId: {
+              taxConfigId: id,
+              roadWidthEntryId: cell.roadWidthEntryId,
+              constructionEntryId: cell.constructionEntryId,
+            },
+          },
+          create: {
             taxConfigId: id,
             roadWidthEntryId: cell.roadWidthEntryId,
             constructionEntryId: cell.constructionEntryId,
+            annualRatePerSqFt: cell.annualRatePerSqFt,
           },
-        },
-        create: {
-          taxConfigId: id,
-          roadWidthEntryId: cell.roadWidthEntryId,
-          constructionEntryId: cell.constructionEntryId,
-          annualRatePerSqFt: cell.annualRatePerSqFt,
-        },
-        update: {
-          annualRatePerSqFt: cell.annualRatePerSqFt,
-        },
-      })
-    }
+          update: {
+            annualRatePerSqFt: cell.annualRatePerSqFt,
+          },
+        })
+      )
+    )
   }
 
-  private async writeParams(id: string, params: RateParams) {
-    await this.prisma.taxConfig.update({
+  private async writeParams(
+    id: string,
+    params: RateParams,
+    db: Prisma.TransactionClient = this.prisma
+  ) {
+    await db.taxConfig.update({
       where: { id },
       data: {
         propertyTaxPct: params.propertyTaxPct,
@@ -234,14 +277,16 @@ export class TaxConfigsService {
     config: TaxConfigWithCells,
     cells: UpsertTaxCellDto[],
     params: RateParams,
-    actorId?: string
+    actorId?: string,
+    tx?: Prisma.TransactionClient
   ) {
+    const db = tx ?? this.prisma
     if (config.status === "ARCHIVED") {
       throw new BadRequestException("Cannot edit archived tax config")
     }
 
-    await this.writeCells(config.id, cells)
-    await this.writeParams(config.id, params)
+    await this.writeCells(config.id, cells, db)
+    await this.writeParams(config.id, params, db)
 
     if (config.status === "PUBLISHED") {
       const nextVersion = config.version + 1
@@ -253,7 +298,7 @@ export class TaxConfigsService {
           annualRatePerSqFt: c.annualRatePerSqFt,
         })),
       }
-      await this.prisma.taxConfigVersion.create({
+      await db.taxConfigVersion.create({
         data: {
           taxConfigId: config.id,
           version: nextVersion,
@@ -261,7 +306,7 @@ export class TaxConfigsService {
           createdById: actorId,
         },
       })
-      await this.prisma.taxConfig.update({
+      await db.taxConfig.update({
         where: { id: config.id },
         data: {
           version: nextVersion,
@@ -271,15 +316,17 @@ export class TaxConfigsService {
       })
     }
 
-    await this.audit.log({
-      action: "APPLY_RATES",
-      entity: "TaxConfig",
-      entityId: config.id,
-      newValue: { cells, params } as unknown as Prisma.InputJsonValue,
-      actorId,
-    })
+    if (!tx) {
+      await this.audit.log({
+        action: "APPLY_RATES",
+        entity: "TaxConfig",
+        entityId: config.id,
+        newValue: { cells, params } as unknown as Prisma.InputJsonValue,
+        actorId,
+      })
+    }
 
-    return this.prisma.taxConfig.findUniqueOrThrow({
+    return db.taxConfig.findUniqueOrThrow({
       where: { id: config.id },
       include: this.include,
     })
@@ -349,70 +396,122 @@ export class TaxConfigsService {
   }
 
   async copyToAllWards(dto: CopyTaxToWardsDto, actorId?: string) {
-    const source = await this.getOrCreate(
-      dto.sourceWardId,
-      dto.assessmentYearId,
-      actorId
-    )
-    const cells = this.resolveCells(source, dto.cells)
-    const params = this.resolveParams(source, dto)
-    const publishAligned = source.status === "PUBLISHED"
-    const alignedVersion = source.version
+    let result: {
+      updated: number
+      skippedPublished: number
+      skippedArchived: number
+      version: number | undefined
+      demands: { created: number; updated: number; total: number }
+      _audit: { sourceConfigId: string; publishAligned: boolean }
+    }
+    try {
+      result = await this.prisma.$transaction(
+        async (tx) => {
+          const source = await this.getOrCreate(
+            dto.sourceWardId,
+            dto.assessmentYearId,
+            actorId,
+            tx
+          )
+          if (source.status === "ARCHIVED") {
+            throw new BadRequestException(
+              "Cannot copy from an archived tax config"
+            )
+          }
+          const cells = this.resolveCells(source, dto.cells)
+          const params = this.resolveParams(source, dto)
+          const publishAligned = source.status === "PUBLISHED"
+          const alignedVersion = source.version
 
-    const wards = await this.prisma.ward.findMany({
-      where: { isActive: true },
-      select: { id: true },
+          const wards = await tx.ward.findMany({
+            where: { isActive: true },
+            select: { id: true },
+          })
+
+          let updated = 0
+          let skippedArchived = 0
+          let demandsCreated = 0
+          let demandsUpdated = 0
+
+          for (const ward of wards) {
+            const config =
+              ward.id === dto.sourceWardId
+                ? source
+                : await this.getOrCreate(
+                    ward.id,
+                    dto.assessmentYearId,
+                    actorId,
+                    tx
+                  )
+
+            if (config.status === "ARCHIVED") {
+              if (ward.id !== dto.sourceWardId) skippedArchived += 1
+              continue
+            }
+
+            if (publishAligned) {
+              await this.applyPublishedRatesAtVersion(
+                config,
+                cells,
+                params,
+                alignedVersion,
+                actorId,
+                tx
+              )
+              const demandCounts = await this.demands.publishForWard(
+                config.wardId,
+                dto.assessmentYearId,
+                actorId,
+                tx
+              )
+              demandsCreated += demandCounts.created
+              demandsUpdated += demandCounts.updated
+            } else {
+              await this.applyRatesToConfig(config, cells, params, actorId, tx)
+            }
+
+            if (ward.id !== dto.sourceWardId) updated += 1
+          }
+
+          return {
+            updated,
+            skippedPublished: skippedArchived,
+            skippedArchived,
+            version: publishAligned ? alignedVersion : undefined,
+            demands: {
+              created: demandsCreated,
+              updated: demandsUpdated,
+              total: demandsCreated + demandsUpdated,
+            },
+            _audit: {
+              sourceConfigId: source.id,
+              publishAligned,
+            },
+          }
+        },
+        { timeout: this.transactionTimeoutMs }
+      )
+    } catch (err) {
+      this.rethrowTransactionError(err)
+    }
+
+    await this.audit.log({
+      action: result._audit.publishAligned ? "COPY_PUBLISH" : "COPY_TO_WARDS",
+      entity: "TaxConfig",
+      entityId: result._audit.sourceConfigId,
+      newValue: {
+        sourceWardId: dto.sourceWardId,
+        assessmentYearId: dto.assessmentYearId,
+        updated: result.updated,
+        skippedArchived: result.skippedArchived,
+        version: result.version,
+        demands: result.demands,
+      },
+      actorId,
     })
 
-    let updated = 0
-    let skippedArchived = 0
-    let demandsCreated = 0
-    let demandsUpdated = 0
-
-    for (const ward of wards) {
-      const config =
-        ward.id === dto.sourceWardId
-          ? source
-          : await this.getOrCreate(ward.id, dto.assessmentYearId, actorId)
-
-      if (config.status === "ARCHIVED") {
-        if (ward.id !== dto.sourceWardId) skippedArchived += 1
-        continue
-      }
-
-      if (publishAligned) {
-        await this.applyPublishedRatesAtVersion(
-          config,
-          cells,
-          params,
-          alignedVersion,
-          actorId
-        )
-        const demandCounts = await this.demands.publishForWard(
-          config.wardId,
-          dto.assessmentYearId,
-          actorId
-        )
-        demandsCreated += demandCounts.created
-        demandsUpdated += demandCounts.updated
-      } else {
-        await this.applyRatesToConfig(config, cells, params, actorId)
-      }
-
-      if (ward.id !== dto.sourceWardId) updated += 1
-    }
-
-    return {
-      updated,
-      skippedPublished: skippedArchived,
-      skippedArchived,
-      version: publishAligned ? alignedVersion : undefined,
-      demands: {
-        created: demandsCreated,
-        updated: demandsUpdated,
-        total: demandsCreated + demandsUpdated,
-      },
-    }
+    const { _audit: _ignored, ...response } = result
+    return response
   }
 
   async preview(dto: TaxPreviewDto) {
@@ -473,105 +572,118 @@ export class TaxConfigsService {
   }
 
   async publish(id: string, dto: PublishTaxConfigDto, actorId?: string) {
-    let config = await this.prisma.taxConfig.findUnique({
-      where: { id },
-      include: this.include,
-    })
-    if (!config) throw new NotFoundException("Tax config not found")
-    if (config.status === "ARCHIVED") {
-      throw new BadRequestException("Cannot publish archived tax config")
-    }
+    let result
+    try {
+      result = await this.prisma.$transaction(
+        async (tx) => {
+          let config = await tx.taxConfig.findUnique({
+            where: { id },
+            include: this.include,
+          })
+          if (!config) throw new NotFoundException("Tax config not found")
+          if (config.status === "ARCHIVED") {
+            throw new BadRequestException("Cannot publish archived tax config")
+          }
 
-    const hasPayload =
-      (dto.cells?.length ?? 0) > 0 ||
-      dto.propertyTaxPct !== undefined ||
-      dto.waterTaxPct !== undefined ||
-      dto.drainageTaxPct !== undefined ||
-      dto.penaltyPct !== undefined ||
-      dto.assessablePct !== undefined ||
-      dto.commercialAssessablePct !== undefined
+          const hasPayload =
+            (dto.cells?.length ?? 0) > 0 ||
+            dto.propertyTaxPct !== undefined ||
+            dto.waterTaxPct !== undefined ||
+            dto.drainageTaxPct !== undefined ||
+            dto.penaltyPct !== undefined ||
+            dto.assessablePct !== undefined ||
+            dto.commercialAssessablePct !== undefined
 
-    const cells = this.resolveCells(config, dto.cells)
-    const params = this.resolveParams(config, dto)
-    const nextSnapshot = this.buildRateSnapshot(cells, params)
-    const currentSnapshot = this.buildRateSnapshot(
-      this.resolveCells(config),
-      this.resolveParams(config, {})
-    )
-    const ratesUnchanged =
-      config.status === "PUBLISHED" &&
-      this.rateSnapshotsEqual(currentSnapshot, nextSnapshot)
+          const cells = this.resolveCells(config, dto.cells)
+          const params = this.resolveParams(config, dto)
+          const nextSnapshot = this.buildRateSnapshot(cells, params)
+          const currentSnapshot = this.buildRateSnapshot(
+            this.resolveCells(config),
+            this.resolveParams(config, {})
+          )
+          const ratesUnchanged =
+            config.status === "PUBLISHED" &&
+            this.rateSnapshotsEqual(currentSnapshot, nextSnapshot)
 
-    if (hasPayload && !ratesUnchanged) {
-      // Write rates without version bump here; publish creates the snapshot.
-      await this.writeCells(config.id, cells)
-      await this.writeParams(config.id, params)
-      config = await this.prisma.taxConfig.findUniqueOrThrow({
-        where: { id },
-        include: this.include,
-      })
-    }
+          if (hasPayload && !ratesUnchanged) {
+            // Write rates without version bump here; publish creates the snapshot.
+            await this.writeCells(config.id, cells, tx)
+            await this.writeParams(config.id, params, tx)
+            config = await tx.taxConfig.findUniqueOrThrow({
+              where: { id },
+              include: this.include,
+            })
+          }
 
-    const nextVersion = ratesUnchanged
-      ? config.version
-      : config.version + (config.status === "PUBLISHED" ? 1 : 0)
-    const snapshot = ratesUnchanged
-      ? currentSnapshot
-      : this.buildRateSnapshot(
-          this.resolveCells(config, hasPayload ? cells : undefined),
-          this.resolveParams(config, hasPayload ? params : {})
-        )
+          const nextVersion = ratesUnchanged
+            ? config.version
+            : config.version + (config.status === "PUBLISHED" ? 1 : 0)
+          const snapshot = ratesUnchanged
+            ? currentSnapshot
+            : this.buildRateSnapshot(
+                this.resolveCells(config, hasPayload ? cells : undefined),
+                this.resolveParams(config, hasPayload ? params : {})
+              )
 
-    if (!ratesUnchanged) {
-      await this.prisma.taxConfigVersion.create({
-        data: {
-          taxConfigId: id,
-          version: nextVersion || config.version,
-          snapshot: snapshot as unknown as Prisma.InputJsonValue,
-          reason: dto.reason,
-          createdById: actorId,
+          if (!ratesUnchanged) {
+            await tx.taxConfigVersion.create({
+              data: {
+                taxConfigId: id,
+                version: nextVersion || config.version,
+                snapshot: snapshot as unknown as Prisma.InputJsonValue,
+                reason: dto.reason,
+                createdById: actorId,
+              },
+            })
+          }
+
+          const published = await tx.taxConfig.update({
+            where: { id },
+            data: {
+              status: "PUBLISHED",
+              version: nextVersion || config.version,
+              publishedAt: new Date(),
+              publishedById: actorId,
+              changeReason: dto.reason,
+              effectiveFrom: dto.effectiveFrom
+                ? new Date(dto.effectiveFrom)
+                : undefined,
+            },
+            include: this.include,
+          })
+
+          const demands = await this.demands.publishForWard(
+            published.wardId,
+            published.assessmentYearId,
+            actorId,
+            tx
+          )
+
+          return {
+            ...published,
+            demands,
+            ratesUnchanged,
+          }
         },
-      })
+        { timeout: this.transactionTimeoutMs }
+      )
+    } catch (err) {
+      this.rethrowTransactionError(err)
     }
-
-    const published = await this.prisma.taxConfig.update({
-      where: { id },
-      data: {
-        status: "PUBLISHED",
-        version: nextVersion || config.version,
-        publishedAt: new Date(),
-        publishedById: actorId,
-        changeReason: dto.reason,
-        effectiveFrom: dto.effectiveFrom
-          ? new Date(dto.effectiveFrom)
-          : undefined,
-      },
-      include: this.include,
-    })
 
     await this.audit.log({
       action: "PUBLISH",
       entity: "TaxConfig",
       entityId: id,
       newValue: {
-        version: published.version,
-        ratesUnchanged,
+        version: result.version,
+        ratesUnchanged: result.ratesUnchanged,
       },
       metadata: dto.reason ? { reason: dto.reason } : undefined,
       actorId,
     })
 
-    const demands = await this.demands.publishForWard(
-      published.wardId,
-      published.assessmentYearId,
-      actorId
-    )
-
-    return {
-      ...published,
-      demands,
-      ratesUnchanged,
-    }
+    return result
   }
 
   private buildRateSnapshot(
@@ -636,25 +748,27 @@ export class TaxConfigsService {
     cells: UpsertTaxCellDto[],
     params: RateParams,
     version: number,
-    actorId?: string
+    actorId?: string,
+    tx?: Prisma.TransactionClient
   ) {
+    const db = tx ?? this.prisma
     if (config.status === "ARCHIVED") {
       throw new BadRequestException("Cannot edit archived tax config")
     }
 
-    await this.writeCells(config.id, cells)
-    await this.writeParams(config.id, params)
+    await this.writeCells(config.id, cells, db)
+    await this.writeParams(config.id, params, db)
 
     const snapshot = this.buildRateSnapshot(
       cells,
       params
     ) as unknown as Prisma.InputJsonValue
-    const existingVersion = await this.prisma.taxConfigVersion.findFirst({
+    const existingVersion = await db.taxConfigVersion.findFirst({
       where: { taxConfigId: config.id, version },
       select: { id: true },
     })
     if (existingVersion) {
-      await this.prisma.taxConfigVersion.update({
+      await db.taxConfigVersion.update({
         where: { id: existingVersion.id },
         data: {
           snapshot,
@@ -662,7 +776,7 @@ export class TaxConfigsService {
         },
       })
     } else {
-      await this.prisma.taxConfigVersion.create({
+      await db.taxConfigVersion.create({
         data: {
           taxConfigId: config.id,
           version,
@@ -672,7 +786,7 @@ export class TaxConfigsService {
       })
     }
 
-    await this.prisma.taxConfig.update({
+    await db.taxConfig.update({
       where: { id: config.id },
       data: {
         status: "PUBLISHED",
@@ -682,12 +796,14 @@ export class TaxConfigsService {
       },
     })
 
-    await this.audit.log({
-      action: "COPY_PUBLISH",
-      entity: "TaxConfig",
-      entityId: config.id,
-      newValue: { version, cells, params } as unknown as Prisma.InputJsonValue,
-      actorId,
-    })
+    if (!tx) {
+      await this.audit.log({
+        action: "COPY_PUBLISH",
+        entity: "TaxConfig",
+        entityId: config.id,
+        newValue: { version, cells, params } as unknown as Prisma.InputJsonValue,
+        actorId,
+      })
+    }
   }
 }

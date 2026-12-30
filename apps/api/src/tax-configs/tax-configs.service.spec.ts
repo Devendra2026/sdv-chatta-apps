@@ -88,7 +88,7 @@ describe("TaxConfigsService copy/publish with client rates", () => {
         findUnique: jest.fn(),
         findMany: jest.fn().mockResolvedValue([]),
       },
-      $transaction: jest.fn(),
+      $transaction: jest.fn((cb: (tx: typeof prisma) => unknown) => cb(prisma)),
     }
     audit = { log: jest.fn() }
     demands = {
@@ -176,12 +176,14 @@ describe("TaxConfigsService copy/publish with client rates", () => {
     expect(demands.publishForWard).toHaveBeenCalledWith(
       "ward-3",
       assessmentYearId,
-      "user-1"
+      "user-1",
+      prisma
     )
     expect(demands.publishForWard).toHaveBeenCalledWith(
       "ward-1",
       assessmentYearId,
-      "user-1"
+      "user-1",
+      prisma
     )
   })
 
@@ -263,7 +265,8 @@ describe("TaxConfigsService copy/publish with client rates", () => {
     expect(demands.publishForWard).toHaveBeenCalledWith(
       "ward-1",
       assessmentYearId,
-      "user-1"
+      "user-1",
+      prisma
     )
     expect(result.demands.total).toBe(3)
     expect(result.ratesUnchanged).toBe(false)
