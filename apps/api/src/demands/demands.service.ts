@@ -167,7 +167,7 @@ export class DemandsService {
     )
     const rules = await this.loadPublishedRules(assessmentYearId, db)
 
-    const batchSize = 100
+    const batchSize = 250
     let created = 0
     let updated = 0
     let cursor: string | undefined
@@ -249,23 +249,29 @@ export class DemandsService {
         }
       }
 
-      for (const survey of surveys) {
-        const existing = existingBySurveyId.get(survey.id) ?? null
-        await this.upsertPublishedDemandForSurvey({
-          survey,
-          assessmentYearId,
-          taxConfig,
-          rules,
-          preserveArrears: true,
-          actorId,
-          tx: db,
-          existingDemand: existing,
-          amountPaidOverride: amountPaidBySurveyId.get(survey.id) ?? 0,
-          priorYearIssueOverride: priorYearIssueBySurveyId.has(survey.id),
-          includeRelations: false,
-        })
-        if (existing) updated += 1
-        else created += 1
+      const writeChunkSize = 10
+      for (let i = 0; i < surveys.length; i += writeChunkSize) {
+        const chunk = surveys.slice(i, i + writeChunkSize)
+        await Promise.all(
+          chunk.map(async (survey) => {
+            const existing = existingBySurveyId.get(survey.id) ?? null
+            await this.upsertPublishedDemandForSurvey({
+              survey,
+              assessmentYearId,
+              taxConfig,
+              rules,
+              preserveArrears: true,
+              actorId,
+              tx: db,
+              existingDemand: existing,
+              amountPaidOverride: amountPaidBySurveyId.get(survey.id) ?? 0,
+              priorYearIssueOverride: priorYearIssueBySurveyId.has(survey.id),
+              includeRelations: false,
+            })
+            if (existing) updated += 1
+            else created += 1
+          })
+        )
       }
 
       cursor = surveys[surveys.length - 1]?.id

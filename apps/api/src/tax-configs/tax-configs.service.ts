@@ -48,7 +48,7 @@ export class TaxConfigsService {
     private readonly demands: DemandsService
   ) {}
 
-  private readonly transactionTimeoutMs = 25000
+  private readonly transactionTimeoutMs = 55000
 
   private rethrowTransactionError(err: unknown): never {
     if (err instanceof Prisma.PrismaClientKnownRequestError) {
