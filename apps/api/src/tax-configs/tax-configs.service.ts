@@ -510,7 +510,9 @@ export class TaxConfigsService {
       actorId,
     })
 
-    const { _audit: _ignored, ...response } = result
+    // _audit is internal and must not reach the client.
+    const { _audit, ...response } = result
+    void _audit
     return response
   }
 

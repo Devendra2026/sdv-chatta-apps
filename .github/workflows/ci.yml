@@ -39,6 +39,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+      # Dokploy writes .env next to the compose file; the api service requires it.
+      - run: cp .env.production.example .env
       - run: pnpm docker:prod:config
       - run: pnpm build
 

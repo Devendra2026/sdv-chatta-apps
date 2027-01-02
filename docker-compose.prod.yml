@@ -24,8 +24,31 @@
 # the container is on. Another Compose stack named `api` on that shared
 # network (stale or unrelated) answers HTTP 404 on :4000 with no Nest
 
+# Shared by every service.
+# init: reaps zombie processes left behind by timed-out health checks.
+# logging: caps each container at 30 MB of logs.
+x-common: &common
+  init: true
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+# Probes start a new process each time. Running them every 5-15s across all
+# stacks on the server used most of its CPU, so healthy containers are checked
+# every 2 minutes. start_interval keeps checks fast during startup, because
+# Traefik only routes to healthy containers.
+x-health: &health
+  interval: 2m
+  timeout: 15s
+  retries: 3
+  start_period: 60s
+  start_interval: 5s
+
 services:
   postgres:
+    <<: *common
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
@@ -35,14 +58,13 @@ services:
     volumes:
       - chhata_pg_data:/var/lib/postgresql/data
     healthcheck:
+      <<: *health
       test: [ "CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\"" ]
-      interval: 5s
-      timeout: 5s
-      retries: 10
     expose:
       - "5432"
 
   redis:
+    <<: *common
     image: redis:7-alpine
     restart: unless-stopped
     environment:
@@ -51,14 +73,13 @@ services:
     volumes:
       - chhata_redis_data:/data
     healthcheck:
+      <<: *health
       test: [ "CMD", "redis-cli", "ping" ]
-      interval: 5s
-      timeout: 5s
-      retries: 10
     expose:
       - "6379"
 
   api:
+    <<: *common
     build:
       context: .
       dockerfile: docker/api.Dockerfile
@@ -108,11 +129,9 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
+      <<: *health
       test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:4000/api/v1/health/ready').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" ]
-      interval: 15s
-      timeout: 10s
-      retries: 10
-      start_period: 120s
+      start_period: 180s
     expose:
       - "4000"
     networks:
@@ -121,6 +140,7 @@ services:
           - chhata-api
 
   portal:
+    <<: *common
     build:
       context: .
       dockerfile: docker/portal.Dockerfile
@@ -141,15 +161,13 @@ services:
       api:
         condition: service_healthy
     healthcheck:
+      <<: *health
       test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then((r)=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))" ]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 30s
     expose:
       - "3000"
 
   web:
+    <<: *common
     build:
       context: .
       dockerfile: docker/web.Dockerfile
@@ -165,11 +183,8 @@ services:
       api:
         condition: service_healthy
     healthcheck:
+      <<: *health
       test: [ "CMD", "node", "-e", "fetch('http://127.0.0.1:3001/').then((r)=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))" ]
-      interval: 15s
-      timeout: 5s
-      retries: 8
-      start_period: 30s
     expose:
       - "3001"
 
